@@ -58,7 +58,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set image name
-        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY}/${{ matrix.name }}" | tr '[:upper:]' '[:lower:]' >> "$GITHUB_ENV"
+        run: |
+          image="$(printf 'ghcr.io/%s/%s' "${GITHUB_REPOSITORY}" "${{ matrix.name }}" | tr '[:upper:]' '[:lower:]')"
+          echo "IMAGE=${image}" >> "$GITHUB_ENV"
 
       - uses: docker/login-action@v3
         with:

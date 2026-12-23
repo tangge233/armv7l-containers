@@ -1,0 +1,160 @@
+name: Weekly armv7l builds
+
+on:
+  schedule:
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Rebuild and push even if the version tag already exists
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: armv7l-build
+  cancel-in-progress: false
+
+jobs:
+  discover:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.scan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - id: scan
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(projects/*/project.json)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo 'matrix={"include":[]}' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          matrix="$(
+            for f in "${files[@]}"; do
+              jq -c --arg dir "$(dirname "$f")" '
+                {name: "", version: "", release_api: "", go: "", node: "",
+                 rust: false, rust_target: "", wasmtime: false, apt: ""}
+                + . + {dir: $dir}
+              ' "$f"
+            done | jq -sc '{include: .}'
+          )"
+          echo "matrix=${matrix}" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: discover
+    if: needs.discover.outputs.matrix != '{"include":[]}'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.discover.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set image name
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY}/${{ matrix.name }}" | tr '[:upper:]' '[:lower:]' >> "$GITHUB_ENV"
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Detect release
+        id: detect
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_API: ${{ matrix.release_api }}
+          FORCE: ${{ inputs.force || false }}
+        run: |
+          set -euo pipefail
+          version="$(jq -r .version "${{ matrix.dir }}/project.json")"
+          if [ -n "${RELEASE_API}" ]; then
+            version="$(curl -fsSL \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              "${RELEASE_API}" | jq -r .tag_name)"
+            if [ -z "${version}" ] || [ "${version}" = "null" ]; then
+              echo "failed to detect latest release" >&2
+              exit 1
+            fi
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          if [ "${FORCE}" = "true" ]; then
+            echo "needs_build=true" >> "$GITHUB_OUTPUT"
+            echo "forcing rebuild of ${version}"
+          elif docker manifest inspect "$IMAGE:${version}" >/dev/null 2>&1; then
+            echo "needs_build=false" >> "$GITHUB_OUTPUT"
+            echo "already published: ${version}"
+          else
+            echo "needs_build=true" >> "$GITHUB_OUTPUT"
+            echo "new release: ${version}"
+          fi
+
+      - if: steps.detect.outputs.needs_build == 'true' && matrix.go != ''
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: ${{ matrix.go }}
+          cache: false
+
+      - if: steps.detect.outputs.needs_build == 'true' && matrix.node != ''
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: ${{ matrix.node }}
+
+      - if: steps.detect.outputs.needs_build == 'true' && matrix.rust == true
+        uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
+        with:
+          cache: false
+          target: ${{ matrix.rust_target }}
+
+      - if: steps.detect.outputs.needs_build == 'true' && matrix.wasmtime == true
+        uses: bytecodealliance/actions/wasmtime/setup@9152e710e9f7182e4c29ad218e4f335a7b203613 # v1.1.3
+
+      - if: steps.detect.outputs.needs_build == 'true' && matrix.apt != ''
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ${{ matrix.apt }}
+
+      - if: steps.detect.outputs.needs_build == 'true'
+        name: Build rootfs
+        env:
+          VERSION: ${{ steps.detect.outputs.version }}
+          REF: ${{ steps.detect.outputs.version }}
+        run: bash "${{ matrix.dir }}/build.sh"
+
+      - if: steps.detect.outputs.needs_build == 'true'
+        uses: docker/setup-qemu-action@v3
+
+      - if: steps.detect.outputs.needs_build == 'true'
+        uses: docker/setup-buildx-action@v3
+
+      - if: steps.detect.outputs.needs_build == 'true'
+        name: Build image
+        run: |
+          docker buildx build \
+            --platform linux/arm/v7 \
+            --load \
+            --tag "$IMAGE:${{ steps.detect.outputs.version }}" \
+            --tag "$IMAGE:latest" \
+            --label "org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}" \
+            --label "org.opencontainers.image.revision=${{ github.sha }}" \
+            --label "org.opencontainers.image.version=${{ steps.detect.outputs.version }}" \
+            -f "${{ matrix.dir }}/Dockerfile" \
+            "${{ matrix.dir }}"
+
+      - if: steps.detect.outputs.needs_build == 'true'
+        name: Smoke test
+        run: bash "${{ matrix.dir }}/smoke-test.sh" "$IMAGE:${{ steps.detect.outputs.version }}"
+
+      - if: steps.detect.outputs.needs_build == 'true'
+        name: Push image
+        run: |
+          docker push "$IMAGE:${{ steps.detect.outputs.version }}"
+          docker push "$IMAGE:latest"
